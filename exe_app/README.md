@@ -38,7 +38,9 @@ View the delivery status in the console or check details using the "Details" but
 
 # Configuration
 
-The API key for sending SMS messages is stored in the config.ini file. You can update it through the settings.
+The API key for sending SMS messages is stored in the config.ini file. You can update it through the settings. Create the key in the Faraz SMS panel under Web service, then Access keys.
+
+Messages are sent through the Faraz SMS web service at `https://api.iranpayamak.com`. Faraz SMS operates its own independent web service. Documentation: [docs.farazsms.com](https://docs.farazsms.com). The official Python package on PyPI is `farazsms`.
 
 # Contributing
 

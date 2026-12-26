@@ -6,10 +6,8 @@ from tkinter import filedialog
 import re
 import webbrowser
 import requests
-import json  
 from tkinter import PhotoImage  
 import requests
-import json
 import configparser
 import os
 import configparser
@@ -33,72 +31,129 @@ user_text = ""  # masage Text entered by the user
 selections_dict = {} # Dictionary to store selections user
 
 
-class FarazSms:
-    '''
-    API documentation: https://docs.ippanel.com/
-    '''
+# Same web-service client as arazsms_api.FarazSms. credit() returns the
+# numeric balance for the window label.
+# Documentation: https://docs.farazsms.com
+DEFAULT_BASE_URL = "https://api.iranpayamak.com"
+DEFAULT_LINE_NUMBER = "90008361"
 
-    def __init__(self, api_key):
-        # Initialize the FarazSms class with the provided API key
+
+def _local_mobile(number):
+    digits = "".join(ch for ch in str(number) if ch.isdigit())
+    if digits.startswith("0098"):
+        digits = digits[4:]
+    if digits.startswith("98") and len(digits) > 10:
+        digits = "0" + digits[2:]
+    if len(digits) == 10 and digits.startswith("9"):
+        digits = "0" + digits
+    return digits
+
+
+def _recipient_list(number):
+    if isinstance(number, str):
+        values = [number]
+    else:
+        values = list(number)
+    return [_local_mobile(value) for value in values]
+
+
+class FarazSms:
+    """
+    Faraz SMS web service client.
+    API documentation: https://docs.farazsms.com
+    Reference: https://panel.iranpayamak.com/web-service-llms.txt
+    """
+
+    def __init__(self, api_key, line_number=DEFAULT_LINE_NUMBER, base_url=DEFAULT_BASE_URL):
         self.api_key = api_key
-        self.base_url = 'https://api2.ippanel.com/api/v1/sms'
+        self.line_number = line_number
+        self.base_url = base_url.rstrip("/")
         self.headers = {
+            "Accept": "application/json",
             "Content-Type": "application/json",
-            "apikey": self.api_key,
+            "Api-Key": self.api_key,
         }
 
-    def _make_request(self, method, endpoint, data=None):
-        # Make a generic HTTP request to the specified endpoint with the given method
-        url = f"{self.base_url}/{endpoint}"
-        response = requests.request(method, url, headers=self.headers, data=data)
+    def _make_request(self, method, endpoint, payload=None, params=None):
+        url = "{0}/{1}".format(self.base_url, endpoint.lstrip("/"))
+        response = requests.request(
+            method,
+            url,
+            headers=self.headers,
+            json=payload,
+            params=params,
+            timeout=30,
+        )
+        try:
+            body = response.json()
+        except ValueError:
+            body = None
+        if 200 <= response.status_code < 300 and body is not None:
+            return body
+        if isinstance(body, dict):
+            return body
+        return {"error": "Request failed with status code {0}".format(response.status_code)}
 
-        # Check if the request was successful (status code 200)
-        if response.status_code != 200:
-            return {"error": f"Request failed with status code {response.status_code}"}
+    def send_message(self, number, msg, line_number=None, number_format="english", schedule=None):
+        # POST /ws/v1/sms/simple — data is the numeric send-request id
+        payload = {
+            "text": msg,
+            "line_number": line_number or self.line_number,
+            "recipients": _recipient_list(number),
+            "number_format": number_format,
+        }
+        if schedule is not None:
+            payload["schedule"] = schedule
+        return self._make_request("POST", "ws/v1/sms/simple", payload=payload)
 
-        # Return the JSON response if successful
-        return response.json()
-
-    def send_message(self, number: list, msg: str):
-        # Send a single SMS message to the specified recipient numbers
-        endpoint = 'send/webservice/single'
-        payload = json.dumps({
-            "sender": "+985000125475",  # Specify the sender number
-            "recipient": number,
-            "message": msg,  # Message content
-            "description": {
-                "summary": 'summary',  # Summary description
-                "count_recipient": f"{len(number)}"  # Count of recipients
-            },
-        })
-        return self._make_request("POST", endpoint, data=payload)
+    def send_pattern(
+        self,
+        code,
+        recipient,
+        attributes=None,
+        line_number=None,
+        number_format="english",
+        schedule=None,
+    ):
+        # POST /ws/v1/sms/pattern
+        payload = {
+            "code": code,
+            "recipient": _local_mobile(recipient),
+            "attributes": attributes or {},
+            "line_number": line_number or self.line_number,
+            "number_format": number_format,
+        }
+        if schedule is not None:
+            payload["schedule"] = schedule
+        return self._make_request("POST", "ws/v1/sms/pattern", payload=payload)
 
     def credit(self):
-        # Retrieve the current account credit information
-        endpoint = 'accounting/credit/show'
-        try :
-            credit =  int(self._make_request("GET", endpoint)['data']['credit'])
-        except  : 
-        #     if  current_language == "English" : 
-        #         credit ='Error in internet or API.'
-        # else : 
-        #         credit = 'خطا در اینترنت یا api'
-            credit = 'error'
-        return  credit 
+        # GET /ws/v1/account/balance — balanceAmount is the balance in Toman
+        try:
+            payload = self._make_request("GET", "ws/v1/account/balance")
+            credit = int(payload["data"]["balanceAmount"])
+        except Exception:
+            credit = "error"
+        return credit
 
-    def Delivery_check(self , bulk_id):
-        '''
-        Check the delivery status of a message with the given bulk ID
-        
-        The status key in response shows the last status of a recipient:
-            2 => delivered
-            4 => discarded
-            1 => pending
-            3 => failed
-            0 => send
-        '''
-        endpoint = f'message/show-recipient/message-id/{bulk_id}'
-        return self._make_request("GET", endpoint)
+    def Delivery_check(self, bulk_id, status=None, page=None, limit=None):
+        """
+        Per-recipient report for a send request.
+        GET /ws/v1/send_request/{send_request_id}/items
+
+        Documented status values:
+            not-started, in-queue, sent, send-failure, delivered,
+            delivery-failure, delivery-undetermined, system-error, blacklist
+        """
+        params = {}
+        if status is not None:
+            params["status"] = status
+        if page is not None:
+            params["page"] = page
+        if limit is not None:
+            params["limit"] = limit
+        endpoint = "ws/v1/send_request/{0}/items".format(bulk_id)
+        return self._make_request("GET", endpoint, params=params or None)
 
 
 # Function to switch language
@@ -152,7 +207,7 @@ def set_english_language():
     failed_status = "Failed"
     discarded_status = "Discarded"
     # English format for displaying status details
-    status_details_format = f'{name_and_last_name} -- {number} -- Status: {status_description}\n'
+    status_details_format = "{name} -- {mobile} -- Status: {status}\n"
 
     # English messages for user actions
     file_not_loaded_error = "File not loaded."
@@ -205,7 +260,7 @@ def set_persian_language():
     discarded_status = "کنار گذاشته شد"
 
     # Format for displaying status details
-    status_details_format = f'{name_and_last_name} -- {number} -- وضعیت: {status_description}\n'
+    status_details_format = "{name} -- {mobile} -- وضعیت: {status}\n"
 
     # Messages for user actions
     file_not_loaded_error = "فایل بارگذاری نشده است"
@@ -361,10 +416,19 @@ def Sending_Status(id , bool):
     # print(bool)
     def Update_Status(id , bool):
         
-        # Get delivery details using the SMS API or use sample data
-        try : 
-            response_data = sms.Delivery_check(id)['data']['deliveries']
-            # print(response_data)
+        # Get delivery details from GET /ws/v1/send_request/{id}/items
+        try :
+            payload = sms.Delivery_check(id)
+            data = payload.get("data") if isinstance(payload, dict) else None
+            if isinstance(data, dict):
+                response_data = data.get("items") or []
+            elif isinstance(data, list):
+                response_data = data
+            else:
+                response_data = []
+            if not isinstance(payload, dict) or payload.get("status") == "error":
+                details_text.insert(tk.END, internet_api_error)
+                return
         except :
             details_text.insert(tk.END, internet_api_error)
             return
@@ -373,8 +437,17 @@ def Sending_Status(id , bool):
         # Clear the existing details_text content
         details_text.delete(1.0, tk.END)
 
-        # Map numeric status codes to text descriptions
+        # Documented item statuses, plus the previous numeric codes
         status_mapping = {
+            "not-started": pending_status,
+            "in-queue": pending_status,
+            "sent": send_status,
+            "delivered": delivered_status,
+            "send-failure": failed_status,
+            "delivery-failure": failed_status,
+            "delivery-undetermined": failed_status,
+            "system-error": failed_status,
+            "blacklist": discarded_status,
             0: send_status,
             1: pending_status,
             2: delivered_status,
@@ -383,20 +456,31 @@ def Sending_Status(id , bool):
         }
         # Insert delivery details into the Text widget with status descriptions
         for i in range(len(response_data)):
-            number =  response_data[i]['recipient']
-            status_code = response_data[i]["status"]
-            status_description = status_mapping.get(status_code, status_details_format)
+            item = response_data[i]
+            number = item.get("mobile") or item.get("recipient") or item.get("number") or ""
+            status_code = item.get("status")
+            status_description = status_mapping.get(status_code, str(status_code))
             
             
             try:
-                # Find the index of the specified phone number
-                index = selected_user['numbers'].index(' '+ number)
+                # Match the reported mobile to the selected row (09xxxxxxxxx)
+                target = _local_mobile(number)
+                index = next(
+                    i
+                    for i, stored in enumerate(selected_user["numbers"])
+                    if _local_mobile(stored) == target
+                )
                 name_and_last_name = f'{str(selected_user["names"][index])} {str(selected_user["last_names"][index])}'
-            except ValueError:
+            except (StopIteration, ValueError):
                 name_and_last_name = 'nan nan'
                         
             
-            details_text.insert(tk.END, status_details_format)
+            details_text.insert(
+                tk.END,
+                status_details_format.format(
+                    name=name_and_last_name, mobile=number, status=status_description
+                ),
+            )
         # Schedule the update_details function to be called again after 30 seconds
         # print('wwww')
         if bool : 
@@ -472,13 +556,12 @@ def Send_sms():
     # Simulate sending a message and receiving a response (replace this with actual SMS sending code)
     # response_data = {'status': 'OK', 'code': 200, 'error_message': '', 'data': {'message_id': 606240441}}
     
-    # sending a message and receiving a response
-    response_data = sms.send_message(selected_user['names'] , entered_message_text)
+    # POST /ws/v1/sms/simple. data is the numeric send-request id.
+    response_data = sms.send_message(selected_user['numbers'], entered_message_text)
     
-    # Check the response status and code
-    if response_data.get('status') == 'OK' and response_data.get('code') == 200:
-        data = response_data.get('data', {})
-        message_id = data.get('message_id')
+    # A successful send has status "success" (HTTP 201).
+    if isinstance(response_data, dict) and response_data.get('status') == 'success':
+        message_id = response_data.get('data')
         # print(message_id)
         
         # Display success message with the message_id
